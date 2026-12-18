@@ -81,6 +81,16 @@ run: venv build ## Build the app and launch it
 	@open "$(APP)"
 
 build: check-xcode $(PROJ) ## Build the app (CONFIG=Debug|Release)
+	@# A frozen sidecar inside the .app wins over sidecar/server.py (Sidecar.swift prefers
+	@# the bundled one), and incremental builds never remove it — so a copy left here once
+	@# silently pins the dev app to stale sidecar code. Only package.sh bundles one, and it
+	@# builds elsewhere (build/dd), so a dev build never should have one. Drop the whole
+	@# .app rather than just the folder: an incremental build won't re-sign a bundle it
+	@# didn't change, which would leave its code signature broken.
+	@if [ -d "$(APP)/Contents/Resources/sidecar" ]; then \
+	  echo "==> stale bundled sidecar in $(APP_NAME).app — rebuilding it (dev builds run sidecar/server.py)"; \
+	  rm -rf "$(APP)"; \
+	fi
 	@echo "==> building $(APP_NAME) ($(CONFIG))"
 	@cd $(APP_DIR) && xcodebuild -project $(APP_NAME).xcodeproj -scheme $(APP_NAME) \
 	  -configuration $(CONFIG) -derivedDataPath "$(DD)" \
