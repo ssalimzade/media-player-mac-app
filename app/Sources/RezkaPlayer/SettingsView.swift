@@ -98,6 +98,15 @@ struct SettingsView: View {
                      + "streamed episodes this fetches a few minutes of each episode's start and "
                      + "end at the lowest quality, once; downloaded episodes need no extra data.")
                     .font(.caption).foregroundStyle(.secondary)
+                Toggle("Send video through this Mac", isOn: $state.streamViaMac)
+                    .disabled(state.proxyEnabled)
+                Text(state.proxyEnabled
+                     ? "Always on while a proxy is set: the video has to come through it."
+                     : "Off: the player — and an AirPlay TV — downloads straight from the internet. "
+                       + "Fewer Wi-Fi hops, and the TV keeps playing if this Mac sleeps. Turn on if "
+                       + "you use a VPN on this Mac to reach HDRezka, since the TV isn't on it. A "
+                       + "direct link that fails to load falls back to this Mac anyway.")
+                    .font(.caption).foregroundStyle(.secondary)
             }
 
             Section("Phone remote") {

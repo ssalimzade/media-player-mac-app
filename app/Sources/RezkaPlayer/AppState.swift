@@ -334,7 +334,7 @@ final class AppState: ObservableObject {
     /// storage node and opens a connection there, taking a second or more off the player's
     /// start. Called when a title page settles on a stream and for the player's next episode.
     func warmStream(_ cdnURL: String) {
-        guard case .ready = sidecar.state else { return }
+        guard streamsUseRelay, case .ready = sidecar.state else { return }   // direct: AVPlayer resolves it
         let now = Date()
         if let at = warmedStreams[cdnURL], now.timeIntervalSince(at) < 60 { return }
         warmedStreams[cdnURL] = now
@@ -443,7 +443,28 @@ final class AppState: ObservableObject {
         return comps.url!.absoluteString
     }
 
-    /// Relay URL on this Mac's **LAN IP** — used for all remote playback, not just AirPlay.
+    /// Send streams through this Mac even with no proxy set. Off by default: then the player (and
+    /// so an AirPlay TV) fetches the CDN itself — one Wi-Fi hop instead of two, and the TV keeps
+    /// playing if the Mac sleeps. On is for a system VPN on the Mac (e.g. to reach HDRezka): the
+    /// CDN link is issued to the VPN's address, which the TV, not on the VPN, may be refused.
+    @AppStorage("streamViaMac") var streamViaMac: Bool = false
+
+    /// Set when a direct stream failed and played through the relay instead (`PlayerView
+    /// .fallBackToRelay`): the cause (a VPN, say) likely holds for every link, so the rest of
+    /// this launch goes through the relay rather than failing once per episode.
+    var directStreamFailed = false
+
+    /// Whether streams play from the sidecar relay rather than straight from the CDN.
+    var streamsUseRelay: Bool { proxyEnabled || streamViaMac || directStreamFailed }
+
+    /// The URL the player opens for a remote stream: the CDN link itself, or the LAN relay when
+    /// `streamsUseRelay`. Both are AirPlay-eligible (neither is loopback), so the same item plays
+    /// on the Mac and, once a TV is picked, on the TV with no source swap.
+    func streamURLString(for cdnURL: String) -> String {
+        streamsUseRelay ? lanRelayURLString(for: cdnURL) : cdnURL
+    }
+
+    /// Relay URL on this Mac's **LAN IP** — used for remote playback whenever `streamsUseRelay`.
     /// AVPlayer's external-playback mode hands the *URL* to the TV, which fetches it itself, so a
     /// `127.0.0.1` relay is useless to the receiver; worse, AVFoundation won't even offer a video
     /// AirPlay route for a loopback URL. A LAN URL works in both cases: the Mac plays it locally,

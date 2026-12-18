@@ -66,6 +66,9 @@ struct PlayerView: View {
     @State private var readyObserver: AnyCancellable?
     @State private var externalObserver: AnyCancellable?
     @State private var swapReadyObserver: AnyCancellable?
+    /// Where a quality switch is headed until its item is ready (and whether to play then), so a
+    /// relay retry of a failed switch lands at the same moment — a failed item reports time 0.
+    @State private var pendingSwap: (at: CMTime, play: Bool)?
     @State private var didSeekResume = false
     @State private var lastRecorded = Date.distantPast
 
@@ -148,11 +151,11 @@ struct PlayerView: View {
         loadStreamOptions()
 
         // The app's one shared player (AppState.player), so a TV picked in its AirPlay menu stays
-        // picked across titles and visits. Remote streams play through this Mac's LAN-IP relay (see
-        // makeItem) — a LAN-routable URL an AirPlay receiver can also fetch. Because it isn't a
+        // picked across titles and visits. Remote streams play from the CDN link or this Mac's
+        // LAN-IP relay (see makeItem) — URLs an AirPlay receiver can also fetch. Neither is a
         // 127.0.0.1 loopback (which a TV can never reach, so AVFoundation suppresses the video
-        // route), the item stays AirPlay-eligible: selecting the TV plays it there, pulling from
-        // this Mac. No source swap needed — the same URL works locally and on the receiver.
+        // route), so the item stays AirPlay-eligible: selecting the TV plays it there. No source
+        // swap needed — the same URL works locally and on the receiver.
         let p = state.player
         p.allowsExternalPlayback = true          // undo a phone "Play on Mac" from an earlier visit
         isExternal = p.isExternalPlaybackActive  // already on the TV: a download goes via /media
@@ -177,7 +180,7 @@ struct PlayerView: View {
         if let e = endObserver { NotificationCenter.default.removeObserver(e); endObserver = nil }
         readyObserver?.cancel(); readyObserver = nil
         externalObserver?.cancel(); externalObserver = nil
-        swapReadyObserver?.cancel(); swapReadyObserver = nil
+        swapReadyObserver?.cancel(); swapReadyObserver = nil; pendingSwap = nil
         state.phoneRemote.detach(id: remoteID)
         overlay.detach()
     }
@@ -212,8 +215,8 @@ struct PlayerView: View {
     private func switchQuality(to q: String) {
         guard !target.isLocal, q != curQuality, let cdn = curStream?.url(for: q), let p = player,
               let item = makeItem(cdnURLString: cdn, isLocal: false) else { return }
-        let at = p.currentTime()
-        let wasPlaying = p.rate != 0
+        let at = pendingSwap?.at ?? p.currentTime()        // a switch still loading reads 0
+        let wasPlaying = pendingSwap?.play ?? (p.rate != 0)
         curQuality = q
         state.preferredQuality = q
         p.pause()                           // don't run the new item from 0 while it loads
@@ -221,16 +224,7 @@ struct PlayerView: View {
         observeEnd(of: item)
         observeReady(of: item)
         p.replaceCurrentItem(with: item)
-        swapReadyObserver = item.publisher(for: \.status)
-            .receive(on: DispatchQueue.main)
-            .sink { status in
-                guard status == .readyToPlay else { return }
-                self.playhead.expectSeek(to: at.seconds)
-                p.seek(to: at, toleranceBefore: .zero, toleranceAfter: .zero) { _ in
-                    if wasPlaying { DispatchQueue.main.async { p.play() } }
-                }
-                self.swapReadyObserver?.cancel(); self.swapReadyObserver = nil
-            }
+        resumeSwap(of: item, at: at, play: wasPlaying)
         refreshOverlay()
         overlay.showToast(String(localized: "Quality: \(q)"))
     }
@@ -269,24 +263,28 @@ struct PlayerView: View {
             }
             return AVPlayerItem(url: URL(fileURLWithPath: cdnURLString))
         }
-        // Route remote streams through the Mac's LAN-IP relay for BOTH local playback and AirPlay:
-        // it's reachable locally and by the TV, egresses via the configured proxy, and — being
-        // LAN-routable rather than 127.0.0.1 — keeps the item AirPlay-eligible so macOS offers a
-        // real video route. Falls back to the loopback relay / direct CDN when no LAN IP exists.
-        let effective = state.lanRelayURLString(for: cdnURLString)
+        // Remote streams play straight from the CDN, or — with a proxy, or "through this Mac" on —
+        // from the Mac's LAN-IP relay. Either way the URL serves local playback and AirPlay alike:
+        // the TV can fetch it, and — not being 127.0.0.1 — it keeps the item AirPlay-eligible so
+        // macOS offers a real video route. A direct link that fails retries via the relay
+        // (`fallBackToRelay`).
+        let effective = state.streamURLString(for: cdnURLString)
         guard let url = URL(string: effective) else { return nil }
-        // HDRezka CDN expects a browser-like User-Agent (harmless for the local relay).
-        let headers = ["User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) " +
-                       "AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Safari/605.1.15"]
-        let asset = AVURLAsset(url: url, options: ["AVURLAssetHTTPHeaderFieldsKey": headers])
-        return AVPlayerItem(asset: asset)
+        return AVPlayerItem(asset: AVURLAsset(url: url, options: Self.streamAssetOptions))
     }
+
+    /// HDRezka CDN expects a browser-like User-Agent (harmless for the local relay). The Mac's
+    /// player only: an AirPlay TV fetches with its own headers, which the CDN accepts too.
+    private static let streamAssetOptions: [String: Any] = ["AVURLAssetHTTPHeaderFieldsKey": [
+        "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) " +
+                      "AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Safari/605.1.15"]]
 
     /// Swap in another episode's item with fresh per-item state (resume seek, skip countdowns,
     /// the end-of-episode guard).
     private func load(_ item: AVPlayerItem, into p: AVPlayer, resumeAt: Double) {
         curResumeAt = resumeAt
         didSeekResume = false
+        swapReadyObserver?.cancel(); swapReadyObserver = nil; pendingSwap = nil
         introSkipAt = nil; creditsSkipAt = nil
         introDone = false; creditsDone = false; endHandled = false
         playhead.reset()
@@ -310,8 +308,8 @@ struct PlayerView: View {
         }
         // Resume seek once the item is ready and duration is known.
         observeReady(of: item)
-        // Track AirPlay engage/disengage for the on-screen notice. No source swap is needed —
-        // remote items already play from the LAN-IP relay the receiver can reach directly.
+        // Track AirPlay engage/disengage for the on-screen notice. No source swap is needed for
+        // streams — their CDN or LAN-relay URL is one the receiver can fetch itself.
         externalObserver = p.publisher(for: \.isExternalPlaybackActive)
             .removeDuplicates()
             .receive(on: DispatchQueue.main)
@@ -327,12 +325,60 @@ struct PlayerView: View {
                 if status == .readyToPlay {
                     self.seekResumeIfNeeded(item: item)
                     self.revealIfPending()
+                } else if status == .failed {
+                    self.fallBackToRelay(from: item)
                 }
             }
     }
 
-    /// AirPlay engaged/disengaged. Remote items need no swap — they already play from the LAN-IP
-    /// relay, which the receiver can fetch directly. Downloaded files do: a `file://` path means
+    /// A stream opened straight from the CDN failed (say a VPN on the Mac got the link issued to
+    /// an address the TV doesn't have): retry the same moment through this Mac's relay. Once per
+    /// item — the relay item isn't a direct one, so a second failure just stays failed.
+    private func fallBackToRelay(from item: AVPlayerItem) {
+        guard !target.isLocal, let p = player, p.currentItem === item,
+              let asset = item.asset as? AVURLAsset, asset.url.path != "/relay" else { return }
+        let cdn = asset.url.absoluteString
+        let relay = state.lanRelayURLString(for: cdn)
+        guard relay != cdn, let url = URL(string: relay) else { return }   // no relay to fall back to
+        PlayerLog.note("direct stream failed (\(item.error?.localizedDescription ?? "unknown")); "
+                       + "retrying through this Mac")
+        state.directStreamFailed = true
+        // A quality switch still in flight knows where it was going; otherwise the item failed
+        // mid-play and still has its time. Not yet resumed at all: the saved position applies.
+        let swap = pendingSwap
+        swapReadyObserver?.cancel(); swapReadyObserver = nil; pendingSwap = nil
+        let at = swap?.at ?? p.currentTime()
+        let play = swap?.play ?? true
+        let resumeHere = didSeekResume && at.seconds.isFinite && at.seconds > 1
+        let relayItem = AVPlayerItem(asset: AVURLAsset(url: url, options: Self.streamAssetOptions))
+        observeEnd(of: relayItem)
+        observeReady(of: relayItem)
+        p.replaceCurrentItem(with: relayItem)
+        if resumeHere {
+            resumeSwap(of: relayItem, at: at, play: play)
+        } else if play {
+            p.play()
+        }
+    }
+
+    /// Once a swapped-in item is ready, seek it to `at` and play if `play`.
+    private func resumeSwap(of item: AVPlayerItem, at: CMTime, play: Bool) {
+        pendingSwap = (at, play)
+        swapReadyObserver = item.publisher(for: \.status)
+            .receive(on: DispatchQueue.main)
+            .sink { status in
+                guard status == .readyToPlay, let p = self.player else { return }
+                self.pendingSwap = nil
+                self.playhead.expectSeek(to: at.seconds)
+                p.seek(to: at, toleranceBefore: .zero, toleranceAfter: .zero) { _ in
+                    if play { DispatchQueue.main.async { p.play() } }
+                }
+                self.swapReadyObserver?.cancel(); self.swapReadyObserver = nil
+            }
+    }
+
+    /// AirPlay engaged/disengaged. Remote items need no swap — the receiver can fetch their CDN
+    /// or LAN-relay URL directly. Downloaded files do: a `file://` path means
     /// nothing to the TV, so point it at the sidecar's `/media` URL while AirPlay is active and
     /// return to the local file afterwards, preserving the playback position.
     private func handleExternalPlaybackChange(_ active: Bool) {

@@ -146,12 +146,17 @@ AVPlayer's **external-playback** (AirPlay) mode hands the *video URL to the TV* 
 itself. Three things follow, and all three are required — miss one and the TV just sits on its idle
 AirPlay screen while the Mac reports "playing on TV":
 
-1. **Never give the receiver a loopback URL.** Remote items always play through
-   `AppState.lanRelayURLString` — a `/relay` URL on the **Mac's LAN IP**
-   (`LANAddress.primaryIPv4()`), used for local playback *and* AirPlay. Beyond the TV being unable
-   to reach `127.0.0.1`, AVFoundation won't even offer a *video* AirPlay route for a loopback item
-   (you get an audio-only route, and `isExternalPlaybackActive` never flips). No source swap is
-   needed on engage, since the same URL serves both. Needs the `0.0.0.0` bind above.
+1. **Never give the receiver a loopback URL.** Remote items play from `AppState.streamURLString`:
+   with no proxy, the **CDN link itself** — the TV fetches it straight from the internet (one Wi-Fi
+   hop, not two, and it survives the Mac sleeping; the CDN serves a Tizen client with no Referer);
+   with a proxy, or Settings → "Send video through this Mac" (`streamViaMac`, for a system VPN —
+   the link is issued to the VPN's IP, which the TV doesn't have), `lanRelayURLString`, a `/relay`
+   URL on the **Mac's LAN IP** (`LANAddress.primaryIPv4()`). A direct item that goes `.failed`
+   retries via the relay (`PlayerView.fallBackToRelay`) and sets `directStreamFailed`, so the rest
+   of that launch uses the relay. Beyond the TV being unable to reach `127.0.0.1`, AVFoundation
+   won't even offer a *video* AirPlay route for a loopback item (you get an audio-only route, and
+   `isExternalPlaybackActive` never flips). Either URL serves local playback and AirPlay, so no
+   source swap is needed on engage. The relay needs the `0.0.0.0` bind above.
 2. **The sidecar must answer `HEAD`.** AirPlay receivers probe the media URL with `HEAD` before
    fetching it. `BaseHTTPRequestHandler` answers `501 Unsupported method` for anything without a
    `do_*`, so the receiver gave up before ever issuing a `GET` — hence `do_HEAD` in `server.py`
