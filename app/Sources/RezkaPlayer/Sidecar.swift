@@ -132,11 +132,15 @@ final class SidecarManager: ObservableObject {
             Task { @MainActor in self?.handleStdout(line) }
         }
 
-        // Drain stderr and discard. The sidecar logs a line per HTTP request; if nobody reads the
-        // pipe it fills (~64 KB) and the sidecar blocks on write — which stalls playback, since
-        // streaming a video issues hundreds of Range requests.
+        // Drain stderr into sidecar.log. The sidecar logs a line per HTTP request; if nobody reads
+        // the pipe it fills (~64 KB) and the sidecar blocks on write — which stalls playback, since
+        // streaming a video issues hundreds of Range requests. Keeping it (capped) means a relay
+        // failure mid-episode — what an AirPlay TV only reports as an error code — leaves a trace.
+        let log = SidecarLog()
         err.fileHandleForReading.readabilityHandler = { handle in
-            _ = handle.availableData
+            let data = handle.availableData
+            if data.isEmpty { handle.readabilityHandler = nil; return }   // EOF: sidecar exited
+            log.append(data)
         }
 
         proc.terminationHandler = { [weak self] p in
@@ -183,5 +187,73 @@ final class SidecarManager: ObservableObject {
                 }
             }
         }
+    }
+}
+
+/// The sidecar's stderr (a line per HTTP request, plus relay failures), kept in
+/// Application Support/RezkaPlayer/sidecar.log with a time stamp per line. Capped: past 1 MB
+/// the file moves to sidecar.log.1 (replacing the older one) and a fresh one starts.
+/// Called from the pipe's reader thread; all file work happens on its own serial queue.
+final class SidecarLog: @unchecked Sendable {
+    private let queue = DispatchQueue(label: "sidecar-log")
+    private let file: URL?
+    private var handle: FileHandle?
+    private var size: UInt64 = 0
+    private var pending = Data()          // a line split across two reads waits here
+    private let limit: UInt64 = 1 << 20
+    private let stamp: DateFormatter = {
+        let f = DateFormatter()
+        f.dateFormat = "dd MMM HH:mm:ss.SSS"
+        return f
+    }()
+
+    init() {
+        let dir = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first?
+            .appendingPathComponent("RezkaPlayer", isDirectory: true)
+        if let dir { try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true) }
+        file = dir?.appendingPathComponent("sidecar.log")
+    }
+
+    func append(_ data: Data) {
+        guard !data.isEmpty else { return }
+        queue.async { [self] in
+            pending.append(data)
+            guard let lastNL = pending.lastIndex(of: UInt8(ascii: "\n")) else {
+                if pending.count > 64 * 1024 { pending.removeAll() }   // no newline ever: drop
+                return
+            }
+            let complete = pending[pending.startIndex...lastNL]
+            pending = Data(pending[pending.index(after: lastNL)...])
+            let now = stamp.string(from: Date())
+            var out = ""
+            for line in String(decoding: complete, as: UTF8.self).split(separator: "\n") {
+                out += "\(now)  \(line)\n"
+            }
+            write(Data(out.utf8))
+        }
+    }
+
+    private func write(_ data: Data) {
+        guard let file else { return }
+        if handle == nil {
+            if !FileManager.default.fileExists(atPath: file.path) {
+                FileManager.default.createFile(atPath: file.path, contents: nil)
+            }
+            handle = try? FileHandle(forWritingTo: file)
+            size = (try? handle?.seekToEnd()) ?? 0
+        }
+        if size + UInt64(data.count) > limit {
+            try? handle?.close()
+            handle = nil
+            let old = file.appendingPathExtension("1")
+            try? FileManager.default.removeItem(at: old)
+            try? FileManager.default.moveItem(at: file, to: old)
+            FileManager.default.createFile(atPath: file.path, contents: nil)
+            handle = try? FileHandle(forWritingTo: file)
+            size = 0
+        }
+        guard let handle else { return }
+        try? handle.write(contentsOf: data)
+        size += UInt64(data.count)
     }
 }

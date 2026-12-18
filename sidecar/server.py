@@ -660,8 +660,10 @@ class Handler(BaseHTTPRequestHandler):
                         break
                     self.wfile.write(chunk)
                     remaining -= len(chunk)
+            if remaining > 0:                      # file shrank under us: don't leave the
+                self.close_connection = True       # client waiting for bytes that won't come
         except (BrokenPipeError, ConnectionResetError):
-            pass  # receiver seeked or stopped; normal
+            self.close_connection = True   # receiver seeked or stopped; normal
 
     def _relay(self, with_body=True):
         """Stream a CDN video to the client through the configured proxy, forwarding Range
@@ -692,7 +694,10 @@ class Handler(BaseHTTPRequestHandler):
         try:
             upstream = relay_fetch(target, headers)
         except Exception as e:
+            sys.stderr.write(f"[sidecar] relay fetch failed: {e!r}\n")
             return self._send(502, {"error": f"relay failed: {e}"}, with_body=with_body)
+        if upstream.status_code >= 400:
+            sys.stderr.write(f"[sidecar] relay upstream answered {upstream.status_code}\n")
 
         try:
             self.send_response(upstream.status_code)
@@ -709,12 +714,25 @@ class Handler(BaseHTTPRequestHandler):
             self.end_headers()
             if not with_body:
                 return                      # HEAD probe satisfied; don't pull the video
+            sent = 0
             for chunk in upstream.iter_content(64 * 1024):
                 if chunk:
                     self.wfile.write(chunk)
+                    sent += len(chunk)
+            promised = upstream.headers.get("content-length", "")
+            if promised.isdigit() and sent < int(promised):
+                # Upstream ended short without raising (no length enforcement): same hang risk.
+                self.close_connection = True
+                sys.stderr.write(f"[sidecar] relay upstream ended short: {sent}/{promised} bytes\n")
         except (BrokenPipeError, ConnectionResetError):
-            pass  # client (AVPlayer) seeked or closed; normal
-        except Exception:
+            self.close_connection = True   # client (AVPlayer) seeked or closed; normal
+        except Exception as e:
+            # The CDN stalled or dropped mid-body. We've already promised Content-Length bytes,
+            # so the connection must close: left open, HTTP/1.1 keep-alive waits for the next
+            # request while the client waits for the rest of this body — an AirPlay TV sat there
+            # until it gave up with an error. Closing lets it re-request the range and carry on.
+            self.close_connection = True
+            sys.stderr.write(f"[sidecar] relay upstream failed mid-stream: {e!r}\n")
             traceback.print_exc()
         finally:
             upstream.close()

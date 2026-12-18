@@ -197,6 +197,17 @@ AirPlay screen while the Mac reports "playing on TV":
    `ProgressStore.load` un-finishes entries marked finished before 75% of the way in (their
    position was kept, so they resume again).
 
+7. **A short body must close the connection.** The relay sends the CDN's `Content-Length` before
+   pulling the bytes; if the CDN drops mid-body, a kept-alive HTTP/1.1 connection leaves the TV
+   waiting for the rest forever (it eventually shows an error, e.g. Samsung's 650). `_relay`/`_media`
+   set `close_connection` whenever fewer bytes went out than promised, so the receiver re-requests.
+   The sidecar's stderr (a line per request + relay failures) goes to `sidecar.log`
+   (`SidecarLog`, 1 MB, one rotation) next to `player-events.log`.
+
+When AirPlay fails to *connect* ("Could not connect to …"), check the network before the app: the
+TV can keep advertising `_airplay._tcp` over mDNS while unicast to it is dead (`ping` → "Host is
+down"). Its AirPlay port is in the advert (`dns-sd -L`), not 7000, and changes per TV boot.
+
 Verified against a Samsung Tizen receiver, which fetches the URL with a `SMART-TV; LINUX; Tizen`
 user-agent. Note this is *AirPlay*, not screen mirroring — mirroring never flips
 `isExternalPlaybackActive`, so none of the above applies to it.
