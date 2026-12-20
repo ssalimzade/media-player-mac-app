@@ -121,8 +121,11 @@ final class AppState: ObservableObject {
     lazy var player: AVPlayer = {
         let p = AVPlayer()
         p.allowsExternalPlayback = true
+        keepAwake = KeepAwake(player: p)
         return p
     }()
+    /// Stops the Mac idling to sleep / the lock screen mid-episode (above all over AirPlay).
+    private var keepAwake: KeepAwake?
     lazy var api = APIClient(sidecar: sidecar) { [weak self] in
         self?.origin ?? "https://hdrezka.ag"
     } cookiesProvider: { [weak self] in

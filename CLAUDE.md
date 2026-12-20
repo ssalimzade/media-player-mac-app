@@ -86,6 +86,10 @@ Packaged DMG: `./scripts/package.sh` → `build/RezkaPlayer.dmg` (see Packaging 
   Continue Watching stored a *media file path* as the page URL and then 404'd trying to load the
   title; carrying it also means a downloaded episode shares progress/watched/Trakt state with the
   streamed one. `ProgressStore.repairLocalFilePathEntries` migrates entries written by older builds.
+- **Keep awake:** `KeepAwake` (owned by `AppState`, watching the shared player's `timeControlStatus`)
+  holds an IOKit "prevent idle display sleep" assertion while playing or buffering. AVKit only does
+  this while it draws video on the Mac, so over AirPlay the Mac idled out and hit the lock screen
+  mid-episode. Paused → normal sleep.
 - **Player:** uses AppKit `AVPlayerView` via `NSViewRepresentable` (`PlayerView.swift`). **Do not use
   SwiftUI `VideoPlayer`** — it crashes during view-metadata instantiation on macOS 26.
 
