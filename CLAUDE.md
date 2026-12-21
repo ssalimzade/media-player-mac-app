@@ -349,7 +349,11 @@ Sparkle (SPM dep in `project.yml`) keeps the app current. Config is in Info.plis
 an `SPUStandardUpdaterController`; the "Check for Updates…" menu item (`RezkaPlayerApp`) and the
 Settings → Updates toggle drive it. **The signing keypair:** private key lives in the maintainer's
 login Keychain *and* the `SPARKLE_ED_PRIVATE_KEY` GitHub Actions secret; public key is embedded.
-Verification is EdDSA-only (independent of Apple notarization). **Rollout is two-release:** the
+Verification is EdDSA-only (independent of Apple notarization). **Debug builds refuse Sparkle's
+background checks** (`UpdaterDelegate.updater(_:mayPerform:)`): a source build carries the
+project's version, usually behind the feed (which is the *upstream* repo's releases), so the daily
+check installed the release over `app/.build` and silently reverted local fixes. "Check for
+Updates…" still works there and asks first. **Rollout is two-release:** the
 version that *adds* Sparkle can't be auto-pulled by older builds — the first auto-update a user sees
 is the release *after* the one they installed.
 
